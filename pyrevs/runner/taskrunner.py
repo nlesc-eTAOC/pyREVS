@@ -4,6 +4,7 @@ import concurrent.futures
 import logging
 import ntpath
 import shutil
+import traceback
 from abc import ABCMeta
 from abc import abstractmethod
 from pathlib import Path
@@ -46,6 +47,35 @@ class WorkerLoggerPlugin(WorkerPlugin):
 
 class RunnerError(Exception):
     """Exception class for the runner."""
+
+
+def run_task(worker_fn: Callable, *args: Any) -> Any:
+    """Run a worker function, converting its errors to a RunnerError.
+
+    Task results and exceptions are pickled back to the main process.
+    Some exceptions cannot be rebuilt there (e.g. a custom exception whose
+    __init__ takes several arguments), which breaks the whole process pool
+    and loses the original error. The error type, message and traceback are
+    therefore passed back as a plain-text RunnerError, which always pickles.
+
+    Args:
+        worker_fn: the worker function
+        *args: the arguments passed to the worker function
+
+    Returns:
+        The return value of the worker function
+
+    Raises:
+        RunnerError if the worker function raised an exception
+    """
+    try:
+        return worker_fn(*args)
+    except Exception as exc:  # noqa: BLE001 - any worker error must come back as a RunnerError
+        tb_str = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        err_msg = f"{type(exc).__name__}: {exc}\n\nWorker traceback:\n{tb_str}"
+    # Raised outside the except block so that the RunnerError holds no
+    # reference to the original exception, which might not unpickle.
+    raise RunnerError(err_msg)
 
 
 class BaseRunner(metaclass=ABCMeta):
@@ -147,7 +177,8 @@ class AsIORunner(BaseRunner):
         """Execute all pending tasks in the process pool.
 
         At most n_workers tasks run at a time. Stops as soon as one task
-        fails: remaining tasks are not submitted and the exception is re-raised.
+        fails: remaining tasks are not submitted and its RunnerError is re-raised,
+        to be logged by the caller with its context.
 
         Returns:
             A list with the return value of each task, in submission order.
@@ -168,18 +199,13 @@ class AsIORunner(BaseRunner):
         next_idx = 0
         while in_flight or next_idx < len(tasks):
             while next_idx < len(tasks) and len(in_flight) < self._n_workers:
-                in_flight[self._executor.submit(self._worker, *tasks[next_idx])] = next_idx
+                in_flight[self._executor.submit(run_task, self._worker, *tasks[next_idx])] = next_idx
                 next_idx += 1
 
             done, _ = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
             for f in done:
-                idx = in_flight.pop(f)
-                excep = f.exception()
-                if excep is not None:
-                    err_msg = "Error in AsIORunner while executing promises."
-                    _logger.error(err_msg, exc_info=excep)
-                    raise excep
-                results[idx] = f.result()
+                # Re-raises the task's error, logged by the caller with its context
+                results[in_flight.pop(f)] = f.result()
 
         return results
 
@@ -235,6 +261,11 @@ class DaskRunner(BaseRunner):
         self._n_workers: int = n_workers
         self._worker = worker_fn
         self._tlist: list[Any] = []
+
+        # Never re-run a task on another worker when Dask believes its worker
+        # was lost: the original might still be running, and a trajectory must
+        # not be advanced twice. A lost worker fails the run instead.
+        dask.config.set({"distributed.scheduler.allowed-failures": 0})
 
         backend = dask_cfg.backend
         if backend == "local":
@@ -332,7 +363,7 @@ class DaskRunner(BaseRunner):
 
     def make_promise(self, task: list[Any]) -> None:
         """Append a task to the internal task list."""
-        self._tlist.append(dask.delayed(self._worker)(*task))
+        self._tlist.append(dask.delayed(run_task)(self._worker, *task))
 
     def just_delay(self, obj: Any) -> Any:
         """Delay an object."""
@@ -345,17 +376,11 @@ class DaskRunner(BaseRunner):
             A list with the return argument of each promised task.
 
         Raises:
-            Exception if compute fails (raise internal error)
+            RunnerError if a task fails, logged by the caller with its context
         """
-        try:
-            res = list(dask.compute(*self._tlist))
-        except Exception:
-            err_msg = "Error in DaskRunner while executing promises."
-            _logger.exception(err_msg)
-            raise
-        else:
-            self._tlist.clear()
-            return res
+        res = list(dask.compute(*self._tlist))
+        self._tlist.clear()
+        return res
 
     def n_workers(self) -> int:
         """Return the number of workers in the runner."""
