@@ -16,7 +16,6 @@ from dask.distributed import WorkerPlugin
 from dask_jobqueue import SLURMCluster
 from typing_extensions import Self
 from pyrevs.utils import setup_logger
-from .worker import worker_async
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -85,23 +84,21 @@ class BaseRunner(metaclass=ABCMeta):
 
 
 class AsIORunner(BaseRunner):
-    """A task runner class based on asyncIO.
+    """A task runner class based on a local process pool.
 
-    An runner that relies on asyncio to schedule
-    tasks concurrently in worker processes.
-    Tasks are added to an internal queue from
-    which worker can take them and put the results
-    back into result queue.
+    Selected with `[runner].type = "asyncio"`. The class and type names
+    are kept for backward compatibility: the runner no longer uses asyncio.
+
+    Tasks are collected by make_promise and executed concurrently
+    in a ProcessPoolExecutor by execute_promises. The pool lives for
+    the duration of the with-block, so worker processes (and any
+    per-process caches) are reused across successive executions.
 
     Attributes:
-        _queue: an asyncio.Queue() to place the tasks in
-        _rqueue: an asyncio.Queue() where the results are returned
         _n_workers: the number of workers in the runner
-        _sync_worker: the synchrone worker function
-        _async_worker: the asynchrone worker function
-        _loop: the event loop associated with the workers
-        _executor: an executor for the worker to work in
-        _workers: a list of worker tasks
+        _worker: the worker function
+        _tasks: the list of pending tasks
+        _executor: the process pool the tasks run in
     """
 
     def __init__(
@@ -112,12 +109,11 @@ class AsIORunner(BaseRunner):
         loglevel: str = "INFO",
         logfile: str | None = None,
     ):
-        """Init the asyncio task runner.
+        """Init the process pool task runner.
 
         Args:
             runner_cfg: a RunnerConfig dataclass
             worker_fn: a synchronous worker function
-            async_wk: an asynchronous worker function
             n_workers: number of workers
             loglevel: optional logging level
             logfile: optional logging file
@@ -125,102 +121,67 @@ class AsIORunner(BaseRunner):
         _ = runner_cfg
         self._loglevel = loglevel
         self._logfile = logfile
-        self._queue: asyncio.Queue[Any] = asyncio.Queue()
-        self._rqueue: asyncio.Queue[Any] = asyncio.Queue()
         self._n_workers: int = n_workers
-        self._sync_worker = worker_fn
-        self._async_worker = worker_async
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._executor: concurrent.futures.Executor | None = None
-        self._workers: list[asyncio.Task[Any]] | None = None
+        self._worker = worker_fn
+        self._tasks: list[list[Any]] = []
+        self._executor: concurrent.futures.ProcessPoolExecutor | None = None
 
     def __enter__(self) -> Self:
-        """To enable use of with."""
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
+        """Start the process pool."""
+        self._executor = concurrent.futures.ProcessPoolExecutor(
+            max_workers=self._n_workers, initializer=setup_logger, initargs=(self._loglevel, self._logfile)
+        )
         return self
 
     def __exit__(self, *args: object) -> None:
-        """Executed leaving with scope."""
-        if self._workers:
-            for w in self._workers:
-                w.cancel()
+        """Shut down the process pool, dropping tasks that have not started."""
         if self._executor:
-            self._executor.shutdown()
-        if self._loop:
-            self._loop.run_until_complete(self._loop.shutdown_asyncgens())
-            self._loop.close()
-            asyncio.set_event_loop(None)
-
-    async def add_task(self, task: list[Any]) -> None:
-        """Append a task to the queue."""
-        await self._queue.put([self._sync_worker, *task])
+            self._executor.shutdown(cancel_futures=True)
+            self._executor = None
 
     def make_promise(self, task: list[Any]) -> None:
-        """A synchronous wrapper to add_task."""
-        asyncio.run(self.add_task(task))
+        """Append a task to the list of pending tasks."""
+        self._tasks.append(task)
 
-    async def run_tasks(self) -> list[Any]:
-        """Create worker tasks and run.
+    def execute_promises(self) -> list[Any]:
+        """Execute all pending tasks in the process pool.
 
-        Initialize the executor and setup the workers (tasks) if not
-        already done.
-        The join() task is created seperately and awaited with the others in
-        order to catch any exception coming from the workers as they are generated
-        and stop everything as soon as one task fails.
+        At most n_workers tasks run at a time. Stops as soon as one task
+        fails: remaining tasks are not submitted and the exception is re-raised.
+
+        Returns:
+            A list with the return value of each task, in submission order.
         """
-        if not self._workers:
-            self._executor = concurrent.futures.ProcessPoolExecutor(
-                max_workers=self._n_workers, initializer=setup_logger, initargs=(self._loglevel, self._logfile)
-            )
-            self._workers = [
-                asyncio.create_task(self._async_worker(self._queue, self._rqueue, self._executor))
-                for _ in range(self._n_workers)
-            ]
-
-        # Create a separate task for the join()
-        # and check the tasks status as they are completed
-        join_task = asyncio.create_task(self._queue.join())
-        done, _ = await asyncio.wait([join_task, *self._workers], return_when=asyncio.FIRST_COMPLETED)
-
-        # If a task raise an exception, cancel all other tasks
-        # and re-raise.
-        for task in done:
-            if task != join_task and task.exception():
-                excep = task.exception()
-                for t in self._workers:
-                    if not t.done():
-                        t.cancel()
-
-                join_task.cancel()
-
-                if excep is None:
-                    err_msg = "Caught an 'odd' exception in tasks !"
-                    raise RunnerError(err_msg)
-
-                raise excep
-
-        # Keep assembling the results list
-        res = []
-        while not self._rqueue.empty():
-            res.append(await self._rqueue.get())
-
-        return res
-
-    def execute_promises(self) -> Any:
-        """A synchronous wrapper to run_tasks."""
-        if not self._loop:
+        if not self._executor:
             err_msg = "AsIORunner has not been initialized."
             _logger.error(err_msg)
             raise RuntimeError(err_msg)
-        try:
-            res = self._loop.run_until_complete(self.run_tasks())
-        except Exception:
-            err_msg = "Error in AsIORunner while executing promises."
-            _logger.exception(err_msg)
-            raise
-        else:
-            return res
+
+        tasks = list(self._tasks)
+        self._tasks.clear()
+        results: list[Any] = [None] * len(tasks)
+
+        # Keep at most n_workers tasks in the pool at any time: the executor
+        # pre-dispatches submitted tasks to its processes, and those can no
+        # longer be cancelled if another task fails.
+        in_flight: dict[concurrent.futures.Future[Any], int] = {}
+        next_idx = 0
+        while in_flight or next_idx < len(tasks):
+            while next_idx < len(tasks) and len(in_flight) < self._n_workers:
+                in_flight[self._executor.submit(self._worker, *tasks[next_idx])] = next_idx
+                next_idx += 1
+
+            done, _ = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
+            for f in done:
+                idx = in_flight.pop(f)
+                excep = f.exception()
+                if excep is not None:
+                    err_msg = "Error in AsIORunner while executing promises."
+                    _logger.error(err_msg, exc_info=excep)
+                    raise excep
+                results[idx] = f.result()
+
+        return results
 
     def n_workers(self) -> int:
         """Return the number of workers in the runner."""
@@ -266,14 +227,13 @@ class DaskRunner(BaseRunner):
         Args:
             runner_cfg: a RunnerConfig dataclass
             worker_fn: a synchronous worker function
-            async_wk: an asynchronous worker function
             n_workers: number of workers
             loglevel: optional logging level
             logfile: optional logging file
         """
         dask_cfg = runner_cfg.dask_config
         self._n_workers: int = n_workers
-        self._sync_worker = worker_fn
+        self._worker = worker_fn
         self._tlist: list[Any] = []
 
         backend = dask_cfg.backend
@@ -372,17 +332,14 @@ class DaskRunner(BaseRunner):
 
     def make_promise(self, task: list[Any]) -> None:
         """Append a task to the internal task list."""
-        self._tlist.append(dask.delayed(self._sync_worker)(*task))
+        self._tlist.append(dask.delayed(self._worker)(*task))
 
     def just_delay(self, obj: Any) -> Any:
         """Delay an object."""
         return dask.delayed(obj)
 
     def execute_promises(self) -> Any:
-        """Execute a list of promises.
-
-        Args:
-            list_of_p: a list of dask promises
+        """Execute the list of promises.
 
         Returns:
             A list with the return argument of each promised task.

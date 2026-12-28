@@ -152,8 +152,9 @@ data structures of the code:
     nworkers = 2                # [OPT, DEF = 1] Number of workers
 
   The ``runner`` manages scheduling the worker tasks over the course of the algorithm. Currently, two
-  runner types are supported: ``asyncio`` is a light runner based on `the asyncio library <https://docs.python.org/3/library/asyncio.html>`_
-  more suited when running `pyREVS` locally (or within the scope of a Slurm job), and ``dask``
+  runner types are supported: ``asyncio`` is a light runner executing tasks in a local pool of worker processes
+  (the name is historical and kept for backward compatibility), more suited when running `pyREVS` locally (or within
+  the scope of a Slurm job), and ``dask``
   leverage `Dask <https://www.dask.org/>`_ and is required when deploying a large `pyREVS` run on a
   cluster.
   The number of independent workers is set by the ``nworkers`` parameter, which defaults to 1. Note that this

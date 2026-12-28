@@ -52,8 +52,9 @@ So the exact number of workers will depends on the sampling strategy used.
 
 Distribution of work is handled by a ``taskrunner`` object, which can have either a ``dask`` or
 an ``asyncio`` backend. The runner will spawn several workers, picking up tasks submitted to the
-runner. When using the ``dask`` runner with Slurm, the workers are spawned in individual Slurm
-jobs.
+runner. The ``asyncio`` backend runs the tasks in a local pool of worker processes, reused for the
+whole sampling stage (the name is historical and kept for backward compatibility). When using the
+``dask`` runner with Slurm, the workers are spawned in individual Slurm jobs.
 
 Algorithm
 ---------
