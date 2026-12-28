@@ -141,7 +141,12 @@ def pool_worker(
             trajdb = get_coredb(trajdb_path)
             get_to_work = trajdb.lock_trajectory(traj.id(), allow_completed_lock=True)
             if not get_to_work:
-                return traj
+                err_msg = (
+                    f"Unable to lock trajectory {traj.id()}: it is already locked. Either another worker is "
+                    "processing it, or a previous run stopped abruptly and left a stale lock to release."
+                )
+                _logger.error(err_msg)
+                raise RuntimeError(err_msg)
 
         inf_msg = f"Advancing {traj.idstr()} [time left: {wall_time}]"
         _logger.info(inf_msg)
