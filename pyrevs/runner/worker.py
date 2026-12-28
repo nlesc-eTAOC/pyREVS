@@ -1,14 +1,11 @@
 """A set of functions used by pyREVS workers."""
 
 from __future__ import annotations
-import asyncio
 import datetime as dt
-import functools
 import logging
 import multiprocessing
 from pathlib import Path
 from typing import TYPE_CHECKING
-from typing import Any
 from pyrevs.core import CoreDB
 from pyrevs.trajectory import Trajectory
 from pyrevs.trajectory.trajectory import UserInterruptError
@@ -16,8 +13,6 @@ from pyrevs.trajectory.trajectory import WallTimeLimitError
 from pyrevs.utils.utils import is_windows_os
 
 if TYPE_CHECKING:
-    import concurrent.futures
-    from collections.abc import Callable
     from pyrevs.strategies.base import TerminationCriterion
 
 
@@ -146,7 +141,12 @@ def pool_worker(
             trajdb = get_coredb(trajdb_path)
             get_to_work = trajdb.lock_trajectory(traj.id(), allow_completed_lock=True)
             if not get_to_work:
-                return traj
+                err_msg = (
+                    f"Unable to lock trajectory {traj.id()}: it is already locked. Either another worker is "
+                    "processing it, or a previous run stopped abruptly and left a stale lock to release."
+                )
+                _logger.error(err_msg)
+                raise RuntimeError(err_msg)
 
         inf_msg = f"Advancing {traj.idstr()} [time left: {wall_time}]"
         _logger.info(inf_msg)
@@ -218,29 +218,3 @@ def ms_worker(
     update_trajectory_in_sql(traj, trajdb, db_path)
 
     return traj
-
-
-async def worker_async(
-    queue: asyncio.Queue[tuple[Callable[..., Any], Trajectory, float, bool, str]],
-    res_queue: asyncio.Queue[asyncio.Future[Trajectory]],
-    executor: concurrent.futures.Executor,
-) -> None:
-    """An async worker for the asyncio taskrunner.
-
-    It wraps the call to one of the above worker functions
-    with access to the queue.
-
-    Args:
-        queue: a queue from which to get tasks
-        res_queue: a queue to put the results in
-        executor: an executor to launch the work in
-    """
-    while True:
-        func, *work_unit = await queue.get()
-        loop = asyncio.get_running_loop()
-        traj: asyncio.Future[Trajectory] = await loop.run_in_executor(
-            executor,
-            functools.partial(func, *work_unit),
-        )
-        await res_queue.put(traj)
-        queue.task_done()

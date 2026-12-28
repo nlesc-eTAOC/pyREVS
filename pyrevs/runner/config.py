@@ -76,7 +76,10 @@ class RunnerConfig:
     type: str = field(
         default="asyncio",
         metadata={
-            "doc": "The type of runner to use. Currently only `asyncio` and `dask` are supported.",
+            "doc": (
+                "The type of runner to use: `asyncio` (a local process pool; the name is kept for backward "
+                "compatibility) or `dask`."
+            ),
         },
     )
     nworkers: int = field(

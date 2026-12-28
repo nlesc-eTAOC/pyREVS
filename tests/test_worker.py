@@ -59,6 +59,24 @@ def test_run_pool_worker_with_sql():
     Path("./test.db").unlink()
 
 
+def test_run_pool_worker_locked_traj(tmp_path: Path):
+    """pool_worker refuses to advance a trajectory already locked in the SQL database."""
+    fmodel = SimpleFModel
+    cfg = Config({"trajectory": {"end_time": 0.01, "step_size": 0.001}})
+    db_path = (tmp_path / "test.db").as_posix()
+    poolfile = CoreDB(db_path)
+    t_test = Trajectory(0, 1.0, fmodel, cfg.load(TrajectoryConfig))
+    poolfile.add_trajectory("dummy.xml", t_test.get_metadata())
+    assert poolfile.lock_trajectory(0)
+    enddate = datetime.datetime.now(tz=datetime.timezone.utc) + datetime.timedelta(seconds=10.0)
+    with pytest.raises(RuntimeError, match="Unable to lock trajectory 0"):
+        pool_worker(t_test, [TargetScoreConvergenceCriterion(0.25)], enddate, db_path)
+    # The trajectory was not advanced, and the lock is untouched
+    assert t_test.current_time() == 0.0
+    assert not poolfile.lock_trajectory(0)
+    del poolfile
+
+
 def test_run_pool_worker_outoftime(caplog: pytest.LogCaptureFixture):
     """Advance trajectory through pool_worker running out of time."""
     fmodel = DoubleWellModel
