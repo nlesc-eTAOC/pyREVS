@@ -1,14 +1,21 @@
 """A set of utility for XML serializing."""
 
+from __future__ import annotations
 import ast
 import logging
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
-from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime
+from typing import TYPE_CHECKING
 from typing import Any
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Generator
+    from collections.abc import Iterable
+    from pathlib import Path
+    from pyrevs.utils.jsonlutils import SnapshotData
 
 _logger = logging.getLogger(__name__)
 
@@ -62,6 +69,7 @@ POD_cast_dict: dict[str, Callable[..., Any]] = {
     "tuple": ast.literal_eval,
     "bool": lambda elem_text: bool(elem_text == "True"),
     "bool_": lambda elem_text: bool(elem_text == "True"),
+    "NoneType": lambda _: None,
 }
 
 
@@ -209,3 +217,45 @@ def read_xml_snapshot(snap: ET.Element) -> tuple[float, float, Any, Any]:
     _, state = manual_cast_snapshot(snap)
 
     return time, score, noise, state
+
+
+def write_trajectory(path: Path, traj_id: str, params: dict[str, Any], snaps: Iterable[SnapshotData]) -> None:
+    """Write a complete XML trajectory file.
+
+    The file is written to a temporary file, then moved in place, such that
+    an existing file is never left half-written.
+
+    Args:
+        path: the trajectory file path
+        traj_id: the trajectory id string, used as root tag
+        params: the trajectory parameters
+        snaps: the snapshots (time, score, noise, state), in time order
+    """
+    root = ET.Element(traj_id)
+    root.append(dict_to_xml("params", params))
+    snaps_xml = ET.SubElement(root, "snapshots")
+    for k, (time, score, noise, state) in enumerate(snaps):
+        snaps_xml.append(make_xml_snapshot(k, time, score, noise, state))
+    tree = ET.ElementTree(root)
+    ET.indent(tree, space="\t", level=0)
+
+    tmp_path = path.with_name(path.name + ".tmp")
+    tree.write(tmp_path.as_posix())
+    tmp_path.replace(path)
+
+
+def read_trajectory(path: Path) -> tuple[dict[str, Any], list[SnapshotData]]:
+    """Read an XML trajectory file.
+
+    Args:
+        path: the trajectory file path
+
+    Returns:
+        a tuple with the header (id and params) and the list of snapshots (time, score, noise, state)
+    """
+    root = ET.parse(path.as_posix()).getroot()
+    params = root.find("params")
+    header = {"id": root.tag, "params": xml_to_dict(params) if params is not None else {}}
+    snapshots = root.find("snapshots")
+    snaps = [read_xml_snapshot(snap) for snap in snapshots] if snapshots is not None else []
+    return header, snaps
