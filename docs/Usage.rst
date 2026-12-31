@@ -183,7 +183,17 @@ data structures of the code:
   Running `pyREVS` on models with more than a dozen dimensions can lead to memory limitation
   issues. It is thus advised to enable storing the data to disk by specifying a path to a
   database in the input file.
-    
+
+  Only one `pyREVS` run can write to an on-disk database at a time: a run holds a file lock on the
+  database (``.pyrevs_run.lock``) and a second run attempting to use it, or to move it aside with
+  ``restart = true``, stops with an error. Read-only access, e.g. for post-processing, is always allowed.
+  The lock is released by the operating system when the run ends, including after a crash. On filesystems
+  without file locking support, a warning is issued and runs are not guarded.
+
+  If a run is interrupted abruptly (crash, Dask or SLURM shutdown), the trajectories being advanced at
+  that time are recovered when the database is next opened by a run: they are released, and their
+  metadata (time, length, maximum score) is rebuilt from their checkpoint file if it is out of date.
+
 Additionally, when using a ``dask`` runner, one has to provide configuration parameters for the
 Dask cluster:
 
