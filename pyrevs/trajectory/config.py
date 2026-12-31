@@ -41,11 +41,11 @@ class TrajectoryConfig:
         },
     )
     chkfile_format: str = field(
-        default="xml",
+        default="jsonl",
         metadata={
             "doc": (
-                "The trajectory chkfile format: `xml` (the entire file is written when stored) or `jsonl` "
-                "(JSON Lines, new snapshots are appended to the file)."
+                "The trajectory chkfile format: `jsonl` (JSON Lines, new snapshots are appended to the file) "
+                "or `xml` (the entire file is written when stored)."
             ),
         },
     )

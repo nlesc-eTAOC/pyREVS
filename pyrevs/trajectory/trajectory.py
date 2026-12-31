@@ -695,7 +695,11 @@ class Trajectory(Generic[T_Noise, T_State]):
 
         # Read in trajectory data
         chkfile_io = jsonlutils if checkfile.suffix == ".jsonl" else xmlutils
-        _, snaps = chkfile_io.read_trajectory(checkfile.absolute())
+        header, snaps = chkfile_io.read_trajectory(checkfile.absolute())
+        if header["id"] != rest_traj.idstr():
+            err_msg = f"Chkfile {checkfile} holds trajectory {header['id']}, not {rest_traj.idstr()}"
+            _logger.error(err_msg)
+            raise ValueError(err_msg)
         for snap_time, score, noise, state in snaps:
             rest_traj._snaps.append(Snapshot[T_Noise, T_State](time=snap_time, score=score, noise=noise, state=state))
 
@@ -1016,6 +1020,10 @@ class Trajectory(Generic[T_Noise, T_State]):
 
         Args:
             path: the chkfile path
+
+        Raises:
+            RuntimeError if the chkfile holds a different history than the trajectory,
+            e.g. when written by another copy of the trajectory
         """
         # The tail is part of the known trajectory history
         known = self._snaps + self._tail
@@ -1029,13 +1037,53 @@ class Trajectory(Generic[T_Noise, T_State]):
             if cache is not None and cache[0] == path.as_posix() and cache[1] == path.stat().st_size:
                 last_k = cache[2]
             else:
-                last_k = jsonlutils.last_snapshot_index(path)
+                last = jsonlutils.last_snapshot(path)
+                last_k = -1 if last is None else last[0]
+                if last is not None:
+                    self._check_chkfile_history(path, known, last)
             new_snaps = known[last_k + 1 :]
             jsonlutils.append_snapshots(path, last_k + 1, _snapshot_data(new_snaps))
             last_k += len(new_snaps)
 
+        # Only skip the next check when the chkfile and the trajectory history match:
+        # an outdated copy behind the chkfile is checked again once it catches up
         if is_chkfile:
-            self._chk_cache = (path.as_posix(), path.stat().st_size, last_k)
+            in_sync = last_k == len(known) - 1
+            self._chk_cache = (path.as_posix(), path.stat().st_size, last_k) if in_sync else None
+
+    def _check_chkfile_history(
+        self, path: Path, known: list[Snapshot[T_Noise, T_State]], last: tuple[int, float, float]
+    ) -> None:
+        """Check that the last snapshot of a chkfile matches the trajectory history.
+
+        Appending to a chkfile written by another copy of the trajectory, which took
+        different steps, would mix two histories. The score is compared with the
+        replay tolerance, since replaying the trajectory tail recomputes the scores.
+
+        Args:
+            path: the chkfile path
+            known: the known snapshots of the trajectory
+            last: the (index, time, score) of the last snapshot in the chkfile
+
+        Raises:
+            RuntimeError if the last chkfile snapshot differs from the trajectory one
+        """
+        k, snap_time, score = last
+        if k >= len(known):
+            # The chkfile is ahead of this (outdated) copy: nothing to append
+            return
+        snap = known[k]
+        if not (
+            isclose(snap.time, snap_time, rel_tol=0.0, abs_tol=1e-12)
+            and isclose(snap.score, score, rel_tol=REPLAY_RTOL, abs_tol=REPLAY_ATOL)
+        ):
+            err_msg = (
+                f"Chkfile {path} holds a different history than trajectory {self.idstr()} at snapshot {k}"
+                f" (time {snap_time}, score {score} instead of time {snap.time}, score {snap.score}):"
+                " was it written by another copy of the trajectory ?"
+            )
+            _logger.error(err_msg)
+            raise RuntimeError(err_msg)
 
     def set_weight(self, weight: float) -> None:
         """Set the trajectory weight.

@@ -194,8 +194,8 @@ def _parse_snapshot_line(line: str) -> dict[str, Any] | None:
     return entry
 
 
-def last_snapshot_index(path: Path) -> int:
-    """Return the index of the last complete snapshot of a trajectory file.
+def last_snapshot(path: Path) -> tuple[int, float, float] | None:
+    """Return the index, time and score of the last complete snapshot of a trajectory file.
 
     An incomplete last line, left by a process stopped while writing,
     is removed from the file.
@@ -204,7 +204,7 @@ def last_snapshot_index(path: Path) -> int:
         path: the trajectory file path
 
     Returns:
-        the index of the last snapshot, -1 if the file only holds the header
+        the (index, time, score) of the last snapshot, None if the file only holds the header
     """
     with path.open("rb+") as f:
         size = f.seek(0, os.SEEK_END)
@@ -229,7 +229,9 @@ def last_snapshot_index(path: Path) -> int:
 
     lines = tail.decode().splitlines()
     entry = _parse_snapshot_line(lines[-1]) if lines else None
-    return int(entry["k"]) if entry is not None else -1
+    if entry is None:
+        return None
+    return int(entry["k"]), float(entry["time"]), float(entry["score"])
 
 
 def read_trajectory(path: Path) -> tuple[dict[str, Any], list[SnapshotData]]:
