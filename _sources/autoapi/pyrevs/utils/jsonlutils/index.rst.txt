@@ -1,0 +1,147 @@
+pyrevs.utils.jsonlutils
+=======================
+
+.. py:module:: pyrevs.utils.jsonlutils
+
+.. autoapi-nested-parse::
+
+   A set of utilities for JSON Lines serialization of trajectories.
+
+   A trajectory checkfile in the JSON Lines format holds one JSON object per line:
+   the first line is a header describing the trajectory, and each following line
+   is a snapshot, in time order:
+
+       {"format": "pyrevs-trajectory", "version": 1, "id": "traj000001_0000", "params": {...}}
+       {"k": 0, "time": 0.0, "score": 0.0, "noise": ..., "state": ...}
+       {"k": 1, "time": 0.01, "score": 0.0012, "noise": ..., "state": null}
+
+   New snapshots are appended at the end of the file without rewriting it. If the
+   process writing the file stops abruptly, at most the last line is incomplete:
+   it is dropped when the file is read or appended to.
+
+   Values that JSON does not handle natively (numpy arrays and scalars, complex,
+   tuple, datetime) are stored as a small tagged object, e.g.
+   {"__ndarray__": [1.0, 2.0], "dtype": "float64"}.
+
+
+
+Attributes
+----------
+
+.. autoapisummary::
+
+   pyrevs.utils.jsonlutils.FORMAT_NAME
+   pyrevs.utils.jsonlutils.FORMAT_VERSION
+   pyrevs.utils.jsonlutils.SnapshotData
+
+
+Exceptions
+----------
+
+.. autoapisummary::
+
+   pyrevs.utils.jsonlutils.JSONLUtilsError
+
+
+Functions
+---------
+
+.. autoapisummary::
+
+   pyrevs.utils.jsonlutils.encode_value
+   pyrevs.utils.jsonlutils.decode_value
+   pyrevs.utils.jsonlutils.write_trajectory
+   pyrevs.utils.jsonlutils.append_snapshots
+   pyrevs.utils.jsonlutils.last_snapshot
+   pyrevs.utils.jsonlutils.read_trajectory
+
+
+Module Contents
+---------------
+
+.. py:data:: FORMAT_NAME
+   :value: 'pyrevs-trajectory'
+
+
+.. py:data:: FORMAT_VERSION
+   :value: 1
+
+
+.. py:data:: SnapshotData
+
+.. py:exception:: JSONLUtilsError
+
+   Bases: :py:obj:`Exception`
+
+
+   Exception class for the jsonlutils.
+
+
+.. py:function:: encode_value(val: Any) -> Any
+
+   Return a JSON-serializable representation of a value.
+
+   :param val: a value
+
+   :returns: the value itself if JSON handles it natively, a tagged object otherwise
+
+   :raises JSONLUtilsError if the value type is not supported:
+
+
+.. py:function:: decode_value(obj: Any) -> Any
+
+   Return the value represented by a decoded JSON object.
+
+   :param obj: an object produced by encode_value, after a JSON round trip
+
+   :returns: the original value
+
+
+.. py:function:: write_trajectory(path: pathlib.Path, traj_id: str, params: dict[str, Any], snaps: collections.abc.Iterable[SnapshotData]) -> None
+
+   Write a complete JSON Lines trajectory file.
+
+   The file is written to a temporary file, then moved in place, such that
+   an existing file is never left half-written.
+
+   :param path: the trajectory file path
+   :param traj_id: the trajectory id string
+   :param params: the trajectory parameters
+   :param snaps: the snapshots, in time order
+
+
+.. py:function:: append_snapshots(path: pathlib.Path, first_k: int, snaps: collections.abc.Iterable[SnapshotData]) -> None
+
+   Append snapshots at the end of an existing JSON Lines trajectory file.
+
+   :param path: the trajectory file path
+   :param first_k: the index of the first appended snapshot
+   :param snaps: the snapshots to append, in time order
+
+
+.. py:function:: last_snapshot(path: pathlib.Path) -> tuple[int, float, float] | None
+
+   Return the index, time and score of the last complete snapshot of a trajectory file.
+
+   An incomplete last line, left by a process stopped while writing,
+   is removed from the file.
+
+   :param path: the trajectory file path
+
+   :returns: the (index, time, score) of the last snapshot, None if the file only holds the header
+
+
+.. py:function:: read_trajectory(path: pathlib.Path) -> tuple[dict[str, Any], list[SnapshotData]]
+
+   Read a JSON Lines trajectory file.
+
+   An incomplete last line, left by a process stopped while writing,
+   is ignored.
+
+   :param path: the trajectory file path
+
+   :returns: a tuple with the header and the list of snapshots (time, score, noise, state)
+
+   :raises JSONLUtilsError if the file is not a valid trajectory file:
+
+

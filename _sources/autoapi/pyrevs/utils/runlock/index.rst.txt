@@ -1,0 +1,67 @@
+pyrevs.utils.runlock
+====================
+
+.. py:module:: pyrevs.utils.runlock
+
+.. autoapi-nested-parse::
+
+   A portable guard preventing two pyREVS runs from writing to the same database.
+
+
+
+Attributes
+----------
+
+.. autoapisummary::
+
+   pyrevs.utils.runlock.RUN_LOCK_FILE
+
+
+Classes
+-------
+
+.. autoapisummary::
+
+   pyrevs.utils.runlock.RunLock
+
+
+Module Contents
+---------------
+
+.. py:data:: RUN_LOCK_FILE
+   :value: '.pyrevs_run.lock'
+
+
+.. py:class:: RunLock(db_path: pathlib.Path)
+
+   An exclusive lock on a database, held for the duration of a run.
+
+   The lock is an OS file lock on a file inside the database folder. The OS
+   releases it when the holding process ends, however it ends (including
+   SIGKILL), so a crashed run never leaves a stale lock behind. The file
+   itself is kept and only records the last holder for error messages.
+
+   If the filesystem does not support file locking, a warning is issued and
+   the run proceeds unguarded.
+
+
+   .. py:method:: acquire() -> None
+
+      Acquire the lock.
+
+      :raises RuntimeError: if another process holds the lock
+
+
+
+   .. py:method:: release() -> None
+
+      Release the lock, if held.
+
+
+
+   .. py:method:: is_held() -> bool
+
+      Return True if this object holds the lock.
+
+
+

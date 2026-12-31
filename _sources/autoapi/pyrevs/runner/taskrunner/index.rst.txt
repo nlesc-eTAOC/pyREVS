@@ -1,0 +1,204 @@
+pyrevs.runner.taskrunner
+========================
+
+.. py:module:: pyrevs.runner.taskrunner
+
+
+Exceptions
+----------
+
+.. autoapisummary::
+
+   pyrevs.runner.taskrunner.RunnerError
+
+
+Classes
+-------
+
+.. autoapisummary::
+
+   pyrevs.runner.taskrunner.WorkerLoggerPlugin
+   pyrevs.runner.taskrunner.BaseRunner
+   pyrevs.runner.taskrunner.AsIORunner
+   pyrevs.runner.taskrunner.DaskRunner
+
+
+Functions
+---------
+
+.. autoapisummary::
+
+   pyrevs.runner.taskrunner.run_task
+   pyrevs.runner.taskrunner.make_runner
+
+
+Module Contents
+---------------
+
+.. py:class:: WorkerLoggerPlugin(loglevel: str, logfile: str | None)
+
+   Bases: :py:obj:`dask.distributed.WorkerPlugin`
+
+
+   A plugin to configure logging on each worker.
+
+
+   .. py:method:: setup(worker: dask.distributed.Worker) -> None
+
+      Configure logging on the worker.
+
+      :param worker: the dask worker
+
+
+
+.. py:exception:: RunnerError
+
+   Bases: :py:obj:`Exception`
+
+
+   Exception class for the runner.
+
+
+.. py:function:: run_task(worker_fn: collections.abc.Callable, *args: Any) -> Any
+
+   Run a worker function, converting its errors to a RunnerError.
+
+   Task results and exceptions are pickled back to the main process.
+   Some exceptions cannot be rebuilt there (e.g. a custom exception whose
+   __init__ takes several arguments), which breaks the whole process pool
+   and loses the original error. The error type, message and traceback are
+   therefore passed back as a plain-text RunnerError, which always pickles.
+
+   :param worker_fn: the worker function
+   :param \*args: the arguments passed to the worker function
+
+   :returns: The return value of the worker function
+
+   :raises RunnerError if the worker function raised an exception:
+
+
+.. py:class:: BaseRunner(runner_cfg: pyrevs.runner.config.RunnerConfig, worker_fn: collections.abc.Callable, n_workers: int = 1, loglevel: str = 'INFO', logfile: str | None = None)
+
+   An ABC for the task runners.
+
+
+   .. py:method:: make_promise(task: list[Any]) -> None
+      :abstractmethod:
+
+
+      Log a new task to the list of task to tackle.
+
+
+
+   .. py:method:: execute_promises() -> Any
+      :abstractmethod:
+
+
+      Execute the list of promises.
+
+
+
+   .. py:method:: n_workers() -> int
+      :abstractmethod:
+
+
+      Return the number of workers in the runner.
+
+
+
+.. py:class:: AsIORunner(runner_cfg: pyrevs.runner.config.RunnerConfig, worker_fn: collections.abc.Callable, n_workers: int = 1, loglevel: str = 'INFO', logfile: str | None = None)
+
+   Bases: :py:obj:`BaseRunner`
+
+
+   A task runner class based on a local process pool.
+
+   Selected with `[runner].type = "asyncio"`. The class and type names
+   are kept for backward compatibility: the runner no longer uses asyncio.
+
+   Tasks are collected by make_promise and executed concurrently
+   in a ProcessPoolExecutor by execute_promises. The pool lives for
+   the duration of the with-block, so worker processes (and any
+   per-process caches) are reused across successive executions.
+
+   :ivar _n_workers: the number of workers in the runner
+   :ivar _worker: the worker function
+   :ivar _tasks: the list of pending tasks
+   :ivar _executor: the process pool the tasks run in
+
+
+
+   .. py:method:: make_promise(task: list[Any]) -> None
+
+      Append a task to the list of pending tasks.
+
+
+
+   .. py:method:: execute_promises() -> list[Any]
+
+      Execute all pending tasks in the process pool.
+
+      At most n_workers tasks run at a time. Stops as soon as one task
+      fails: remaining tasks are not submitted and its RunnerError is re-raised,
+      to be logged by the caller with its context.
+
+      :returns: A list with the return value of each task, in submission order.
+
+
+
+   .. py:method:: n_workers() -> int
+
+      Return the number of workers in the runner.
+
+
+
+.. py:class:: DaskRunner(runner_cfg: pyrevs.runner.config.RunnerConfig, worker_fn: collections.abc.Callable, n_workers: int = 1, loglevel: str = 'INFO', logfile: str | None = None)
+
+   Bases: :py:obj:`BaseRunner`
+
+
+   A task runner class based on Dask.
+
+   An runner that relies on dask to schedule
+   a tasks concurrently in workers.
+
+
+   .. py:method:: make_promise(task: list[Any]) -> None
+
+      Append a task to the internal task list.
+
+
+
+   .. py:method:: just_delay(obj: Any) -> Any
+
+      Delay an object.
+
+
+
+   .. py:method:: execute_promises() -> Any
+
+      Execute the list of promises.
+
+      :returns: A list with the return argument of each promised task.
+
+      :raises RunnerError if a task fails, logged by the caller with its context:
+
+
+
+   .. py:method:: n_workers() -> int
+
+      Return the number of workers in the runner.
+
+
+
+.. py:function:: make_runner(runner_cfg: pyrevs.runner.config.RunnerConfig, worker_fn: collections.abc.Callable, loglevel: str = 'INFO', logfile: str | None = None, max_workers: int = -1) -> BaseRunner
+
+   Factory that instantiates a configured runner.
+
+   :param runner_cfg: a config mapping for the runner
+   :param worker_fn: a worker function
+   :param loglevel: logging level
+   :param logfile: logging file
+   :param max_workers: maximum number of workers
+
+
