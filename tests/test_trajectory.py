@@ -1,5 +1,6 @@
 """Tests for the pyrevs.trajectory class."""
 
+import pickle
 from dataclasses import FrozenInstanceError
 from math import isclose
 from pathlib import Path
@@ -12,6 +13,8 @@ from pyrevs.diagnostics import DiagnosticAnalyst
 from pyrevs.strategies.base import TargetScoreConvergenceCriterion
 from pyrevs.trajectory import Trajectory
 from pyrevs.trajectory import TrajectoryConfig
+from pyrevs.utils import jsonlutils
+from pyrevs.utils.jsonlutils import read_trajectory
 from pyrevs.utils.utils import moving_avg
 from tests.dwmodel import DoubleWellModel
 from tests.models import SimpleFModel
@@ -576,3 +579,242 @@ def test_sparse_dw_traj_with_branching():
     branched_test = Trajectory.branch_from_trajectory(t_test[from_idx], t_test[rst_idx], rst_val, 0.25)
     branched_test.advance(termination_criteria=[TargetScoreConvergenceCriterion(0.95)])
     assert branched_test.score_max() > t_test[rst_idx].score_max()
+
+
+# Trajectories stored in the JSON Lines chkfile format
+
+NO_CONVERGENCE = [TargetScoreConvergenceCriterion(10.0)]
+
+
+def _dw_traj(traj_cfg: dict, tid: int = 1) -> Trajectory:
+    """A deterministic double-well trajectory."""
+    cfg = Config({"trajectory": {"end_time": 15.0, "step_size": 0.01, **traj_cfg}})
+    return Trajectory(
+        tid,
+        1.0,
+        DoubleWellModel,
+        cfg.load(TrajectoryConfig),
+        model_params={"noise_amplitude": 0.8},
+        deterministic=True,
+    )
+
+
+def _assert_file_matches(traj: Trajectory, path: Path) -> None:
+    """The chkfile holds exactly the trajectory history, without duplicate."""
+    _, snaps = read_trajectory(path)
+    assert len(snaps) == traj.get_length()
+    assert np.array_equal([s[0] for s in snaps], traj.get_time_array())
+    assert np.array_equal([s[1] for s in snaps], traj.get_score_array())
+
+
+def _count_calls(monkeypatch: pytest.MonkeyPatch, name: str) -> list[int]:
+    """Count the calls to a jsonlutils function."""
+    calls: list[int] = []
+    original = getattr(jsonlutils, name)
+
+    def wrapper(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(jsonlutils, name, wrapper)
+    return calls
+
+
+def test_config_rejects_unknown_format():
+    """Only xml and jsonl chkfile formats are accepted."""
+    cfg = Config({"trajectory": {"step_size": 0.01, "chkfile_format": "yaml"}}).load(TrajectoryConfig)
+    with pytest.raises(ValueError, match="chkfile_format"):
+        cfg.validate()
+
+
+def test_checkfile_name_follows_format():
+    """The chkfile extension follows the chkfile format, jsonl by default."""
+    assert _dw_traj({}).checkfile_name().endswith(".jsonl")
+    assert _dw_traj({"chkfile_format": "xml"}).checkfile_name().endswith(".xml")
+
+
+def test_jsonl_appended_every_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An on-disk jsonl trajectory is appended at every step, written in full only once."""
+    writes = _count_calls(monkeypatch, "write_trajectory")
+    appends = _count_calls(monkeypatch, "append_snapshots")
+    traj = _dw_traj({"chkfile_format": "jsonl"})
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.set_checkfile(chkfile)
+
+    traj.advance(nstep_end=20, termination_criteria=NO_CONVERGENCE)
+    assert len(writes) == 1
+    assert len(appends) == 19
+    _assert_file_matches(traj, chkfile)
+
+    # Storing again appends nothing new
+    traj.store()
+    _assert_file_matches(traj, chkfile)
+
+
+def test_jsonl_not_written_when_not_on_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A jsonl trajectory outside of an on-disk database is not written at every step."""
+    monkeypatch.chdir(tmp_path)
+    traj = _dw_traj({"chkfile_format": "jsonl"})
+    traj.advance(nstep_end=10, termination_criteria=NO_CONVERGENCE)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_jsonl_dump_all_disabled(tmp_path: Path):
+    """With chkfile_dump_all = false, a jsonl trajectory is only written when stored."""
+    traj = _dw_traj({"chkfile_format": "jsonl", "chkfile_dump_all": False})
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.set_checkfile(chkfile)
+    traj.advance(nstep_end=10, termination_criteria=NO_CONVERGENCE)
+    assert not chkfile.exists()
+    traj.store()
+    _assert_file_matches(traj, chkfile)
+
+
+def test_xml_dump_all_still_opt_in(tmp_path: Path):
+    """An on-disk xml trajectory is still only written when stored by default."""
+    traj = _dw_traj({"chkfile_format": "xml"})
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.set_checkfile(chkfile)
+    traj.advance(nstep_end=5, termination_criteria=NO_CONVERGENCE)
+    assert not chkfile.exists()
+
+
+def test_jsonl_restore_and_replay_sparse(tmp_path: Path):
+    """A restored sparse trajectory replays its tail without duplicating snapshots on disk."""
+    traj = _dw_traj({"chkfile_format": "jsonl", "sparse_freq": 10})
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.set_checkfile(chkfile)
+    traj.advance(nstep_end=25, termination_criteria=NO_CONVERGENCE)
+
+    restored = Trajectory.restore_from_checkfile(
+        chkfile,
+        traj.get_metadata(),
+        DoubleWellModel,
+        traj._traj_cfg,
+        model_params={"noise_amplitude": 0.8},
+    )
+    restored.set_checkfile(chkfile)
+    assert restored.get_length() == traj.get_length()
+    assert np.array_equal(restored.get_score_array(), traj.get_score_array())
+
+    # Replaying the tail (steps 21 to 25), then taking new steps. The original
+    # trajectory, used as a reference, continues in its own chkfile
+    restored.advance(nstep_end=40, termination_criteria=NO_CONVERGENCE)
+    traj.set_checkfile(tmp_path / "reference.jsonl")
+    traj.advance(nstep_end=40, termination_criteria=NO_CONVERGENCE)
+    _assert_file_matches(restored, chkfile)
+    assert np.allclose(restored.get_score_array()[:26], traj.get_score_array()[:26], rtol=0.0, atol=1e-12)
+
+
+def test_jsonl_resume_after_crash(tmp_path: Path):
+    """A trajectory resumes from its chkfile after a crash left an incomplete last line."""
+    traj = _dw_traj({"chkfile_format": "jsonl"})
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.set_checkfile(chkfile)
+    traj.advance(nstep_end=15, termination_criteria=NO_CONVERGENCE)
+    with chkfile.open("a") as f:
+        f.write('{"k": 16, "time": 0.1')
+
+    restored = Trajectory.restore_from_checkfile(
+        chkfile,
+        traj.get_metadata(),
+        DoubleWellModel,
+        traj._traj_cfg,
+        model_params={"noise_amplitude": 0.8},
+    )
+    restored.set_checkfile(chkfile)
+    assert restored.get_length() == 16
+    restored.advance(nstep_end=25, termination_criteria=NO_CONVERGENCE)
+    _assert_file_matches(restored, chkfile)
+
+
+def test_jsonl_stale_copy_does_not_duplicate(tmp_path: Path):
+    """Storing an outdated copy of a trajectory leaves the chkfile untouched."""
+    traj = _dw_traj({"chkfile_format": "jsonl"})
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.set_checkfile(chkfile)
+    traj.advance(nstep_end=10, termination_criteria=NO_CONVERGENCE)
+    stale = pickle.loads(pickle.dumps(traj))
+    traj.advance(nstep_end=20, termination_criteria=NO_CONVERGENCE)
+
+    before = chkfile.read_text()
+    stale.store()
+    assert chkfile.read_text() == before
+
+
+def test_jsonl_store_to_other_path(tmp_path: Path):
+    """Storing to another path writes a complete file, leaving the chkfile as is."""
+    traj = _dw_traj({"chkfile_format": "jsonl"})
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.set_checkfile(chkfile)
+    traj.advance(nstep_end=10, termination_criteria=NO_CONVERGENCE)
+    other = tmp_path / "copy.jsonl"
+    other.write_text("leftover\n")
+    traj.store(other)
+    _assert_file_matches(traj, other)
+    _assert_file_matches(traj, chkfile)
+
+
+def test_jsonl_branched_traj(tmp_path: Path):
+    """A branched trajectory gets its own jsonl chkfile, appended from then on."""
+    ancestor = _dw_traj({"chkfile_format": "jsonl", "sparse_freq": 5})
+    ancestor.set_checkfile(tmp_path / ancestor.checkfile_name())
+    ancestor.set_workdir(tmp_path / "ancestor")
+    ancestor.advance(nstep_end=40, termination_criteria=NO_CONVERGENCE)
+    level = float(np.median(ancestor.get_score_array()))
+
+    discarded = _dw_traj({"chkfile_format": "jsonl", "sparse_freq": 5}, tid=2)
+    discarded.set_checkfile(tmp_path / discarded.checkfile_name())
+    discarded.set_workdir(tmp_path / "discarded")
+    child = Trajectory.branch_from_trajectory(ancestor, discarded, level, 0.5)
+
+    chkfile = child.get_checkfile()
+    assert chkfile.suffix == ".jsonl"
+    assert chkfile != discarded.get_checkfile()
+    child.store()
+    _assert_file_matches(child, chkfile)
+    child.advance(nstep_end=child.get_length() + 15, termination_criteria=NO_CONVERGENCE)
+    _assert_file_matches(child, chkfile)
+
+
+def test_xml_chkfile_still_restored(tmp_path: Path):
+    """Existing xml chkfiles are still read."""
+    traj = _dw_traj({})
+    traj.advance(nstep_end=10, termination_criteria=NO_CONVERGENCE)
+    chkfile = tmp_path / "traj.xml"
+    traj.store(chkfile)
+    restored = Trajectory.restore_from_checkfile(
+        chkfile, traj.get_metadata(), DoubleWellModel, traj._traj_cfg, model_params={"noise_amplitude": 0.8}
+    )
+    assert np.array_equal(restored.get_score_array(), traj.get_score_array())
+
+
+def test_jsonl_diverging_copy_raises(tmp_path: Path):
+    """A copy of a trajectory taking different steps cannot append to the chkfile."""
+    traj = _dw_traj({"chkfile_format": "jsonl"})
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.set_checkfile(chkfile)
+    traj.advance(nstep_end=10, termination_criteria=NO_CONVERGENCE)
+    copy = pickle.loads(pickle.dumps(traj))
+    # The copy draws a different noise from now on
+    copy._fmodel._rng = np.random.default_rng(1234)
+    traj.advance(nstep_end=20, termination_criteria=NO_CONVERGENCE)
+
+    before = chkfile.read_text()
+    with pytest.raises(RuntimeError, match="different history"):
+        copy.advance(nstep_end=25, termination_criteria=NO_CONVERGENCE)
+    assert chkfile.read_text() == before
+
+
+@pytest.mark.parametrize("chkfile_format", ["xml", "jsonl"])
+def test_restore_wrong_trajectory_raises(tmp_path: Path, chkfile_format: str):
+    """Restoring a trajectory from the chkfile of another trajectory raises."""
+    traj = _dw_traj({"chkfile_format": chkfile_format})
+    traj.advance(nstep_end=5, termination_criteria=NO_CONVERGENCE)
+    chkfile = tmp_path / traj.checkfile_name()
+    traj.store(chkfile)
+    other = _dw_traj({"chkfile_format": chkfile_format}, tid=2)
+    with pytest.raises(ValueError, match="holds trajectory traj000001_0000, not traj000002_0000"):
+        Trajectory.restore_from_checkfile(
+            chkfile, other.get_metadata(), DoubleWellModel, traj._traj_cfg, model_params={"noise_amplitude": 0.8}
+        )

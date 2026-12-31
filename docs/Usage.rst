@@ -133,7 +133,8 @@ data structures of the code:
     step_size = 0.01            # [REQ] Step size
     sparse_freq = 1             # [OPT, DEF = 1] Frequency of states sampling
     sparse_start = 0            # [OPT, DEF = 0] Starting index of states sampling
-    chkfile_dump_all = false    # [OPT, DEF = false] Update trajectory checkpoint file at each step
+    chkfile_format = "jsonl"    # [OPT, DEF = "jsonl"] Checkpoint file format: "jsonl" or "xml"
+    chkfile_dump_all = false    # [OPT, DEF = true for jsonl, false for xml] Update checkpoint file at each step
 
   The trajectory object holds the system states in a chronological order, from time :math:`t=0` to
   an optional prescribed end time ``t_end`` provided at runtime.
@@ -142,6 +143,15 @@ data structures of the code:
   The trajectory object also enables sub-sampling the system state, only storing the state every n steps (``sparse_freq = n``).
   Internally, the trajectory object will keep track of the noise increment to ensure consistency of
   the full history if needed (assuming your model is deterministic under a prescribed noise).
+
+  When using an on-disk database, each trajectory is saved in a checkpoint file. With the default ``jsonl``
+  format (`JSON Lines <https://jsonlines.org/>`_), the file holds a header line followed by one line per
+  snapshot: new snapshots are appended to the file, which is updated at each step by default. The file stays
+  human-readable, can be followed while the trajectory runs (e.g. ``tail -f``), and a run stopped abruptly
+  leaves at most an incomplete last line, ignored upon restart. With the ``xml`` format, the entire file is
+  written each time the trajectory is saved, by default at the end of each trajectory advance.
+  The format is set when the database is created and cannot be changed afterward. Databases created before
+  the ``chkfile_format`` option existed cannot be restarted.
 
 - Runner parameters:
 

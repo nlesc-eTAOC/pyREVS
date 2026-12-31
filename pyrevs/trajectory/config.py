@@ -40,10 +40,22 @@ class TrajectoryConfig:
             "doc": "The first step at which the model state is stored in the trajectory.",
         },
     )
-    chkfile_dump_all: bool = field(
-        default=False,
+    chkfile_format: str = field(
+        default="jsonl",
         metadata={
-            "doc": "Whether to dump all trajectory chkfile at every step.",
+            "doc": (
+                "The trajectory chkfile format: `jsonl` (JSON Lines, new snapshots are appended to the file) "
+                "or `xml` (the entire file is written when stored)."
+            ),
+        },
+    )
+    chkfile_dump_all: bool | None = field(
+        default=None,
+        metadata={
+            "doc": (
+                "Whether to update the trajectory chkfile at every step. "
+                "Defaults to true for the `jsonl` format and false for the `xml` format."
+            ),
         },
     )
 
@@ -51,4 +63,7 @@ class TrajectoryConfig:
         """Validate trajectory configuration."""
         if self.step_size <= 0:
             err_msg = "TrajectoryConfig.step_size must be > 0"
+            raise ValueError(err_msg)
+        if self.chkfile_format not in ("xml", "jsonl"):
+            err_msg = f"TrajectoryConfig.chkfile_format must be 'xml' or 'jsonl', got '{self.chkfile_format}'"
             raise ValueError(err_msg)

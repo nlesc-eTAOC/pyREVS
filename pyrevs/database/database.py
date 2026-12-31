@@ -483,11 +483,11 @@ class Database(Generic[T_Noise, T_State]):
         # Also adds it to the SQL pool file.
         # and set the checkfile
         if self.to_disk():
-            checkfile_str = f"./trajectories/{a_traj.idstr()}.xml"
+            checkfile_str = f"./trajectories/{a_traj.checkfile_name()}"
             checkfile = Path(self._abs_path) / checkfile_str
             a_traj.set_checkfile(checkfile)
         else:
-            checkfile_str = f"{a_traj.idstr()}.xml"
+            checkfile_str = a_traj.checkfile_name()
         if update_db:
             self._require_pool_db().add_trajectory(checkfile_str, a_traj.get_metadata())
 
@@ -500,7 +500,7 @@ class Database(Generic[T_Noise, T_State]):
             a_traj: the trajectory
             update_db: True to update the SQL DB content
         """
-        checkfile_str = f"./trajectories/{a_traj.idstr()}.xml"
+        checkfile_str = f"./trajectories/{a_traj.checkfile_name()}"
         checkfile = Path(self._abs_path) / checkfile_str
         a_traj.set_checkfile(checkfile)
         if update_db:

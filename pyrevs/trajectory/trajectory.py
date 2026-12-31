@@ -6,7 +6,6 @@ import json
 import logging
 import shutil
 import time
-import xml.etree.ElementTree as ET
 from dataclasses import asdict
 from dataclasses import replace
 from enum import Enum
@@ -23,14 +22,15 @@ from pyrevs.core import Snapshot
 from pyrevs.diagnostics import DiagDB
 from pyrevs.diagnostics import DiagnosticPlugin
 from pyrevs.diagnostics import diagnosticfactory
-from pyrevs.utils.xmlutils import dict_to_xml
-from pyrevs.utils.xmlutils import make_xml_snapshot
-from pyrevs.utils.xmlutils import read_xml_snapshot
+from pyrevs.utils import jsonlutils
+from pyrevs.utils import xmlutils
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pyrevs.core import Config
     from pyrevs.core import ForwardModelBaseClass
     from pyrevs.strategies.base import TerminationCriterion
+    from pyrevs.utils.jsonlutils import SnapshotData
     from .config import TrajectoryConfig
 
 _logger = logging.getLogger(__name__)
@@ -92,6 +92,11 @@ def get_index_from_id(identity: str) -> tuple[int, int]:
         trajectory index and number of branching
     """
     return int(identity[-10:-5]), int(identity[-4:])
+
+
+def _snapshot_data(snaps: list[Snapshot[T_Noise, T_State]]) -> Iterator[SnapshotData]:
+    """Return the snapshots as plain (time, score, noise, state) tuples, for the chkfile writers."""
+    return ((s.time, s.score, s.noise, s.state) for s in snaps)
 
 
 class Trajectory(Generic[T_Noise, T_State]):
@@ -194,9 +199,17 @@ class Trajectory(Generic[T_Noise, T_State]):
 
         # For large models, the state may not be available at each snapshot due
         # to memory constraint (both in-memory and on-disk). Sparse state can
-        # be specified. Finally, writing a chkfile to disk at each step might
-        # incur a performance hit and is by default disabled.
-        self._checkFile: Path = Path(f"{self.idstr()}.xml")
+        # be specified. The chkfile format sets whether the chkfile is updated
+        # at each step by default (jsonl, appending) or only when explicitly
+        # stored (xml, rewriting the entire file).
+        self._checkFile: Path = Path(self.checkfile_name())
+
+        # True once the chkfile is set by an on-disk database: only then
+        # is the chkfile updated at each step by default
+        self._on_disk: bool = False
+
+        # Last known state of a jsonl chkfile: (path, size, last snapshot index)
+        self._chk_cache: tuple[str, int, int] | None = None
 
         # Each trajectory has its own instance of the forward model
         if frozen or fmodel_t is None:
@@ -251,6 +264,18 @@ class Trajectory(Generic[T_Noise, T_State]):
             path: the new checkFile
         """
         self._checkFile = path
+        self._on_disk = True
+        self._chk_cache = None
+
+    def checkfile_name(self) -> str:
+        """Return the trajectory chkfile name, with the extension of the chkfile format."""
+        return f"{self.idstr()}.{self._traj_cfg.chkfile_format}"
+
+    def _dump_every_step(self) -> bool:
+        """Return True if the chkfile should be updated at each step."""
+        if self._traj_cfg.chkfile_dump_all is not None:
+            return self._traj_cfg.chkfile_dump_all
+        return self._on_disk and self._traj_cfg.chkfile_format == "jsonl"
 
     def set_workdir(self, path: Path) -> None:
         """Setter of the trajectory working directory.
@@ -522,7 +547,7 @@ class Trajectory(Generic[T_Noise, T_State]):
         # Append a snapshot at the beginning of the time step
         self._append_snapshot(score)
 
-        if self._traj_cfg.chkfile_dump_all:
+        if self._dump_every_step():
             self.store()
 
         self._score_max = max(self._score_max, score)
@@ -658,7 +683,7 @@ class Trajectory(Generic[T_Noise, T_State]):
         workdir: Path | None = None,
         frozen: bool = False,
     ) -> Trajectory[T_Noise, T_State]:
-        """Return a trajectory restored from an XML chkfile."""
+        """Return a trajectory restored from a chkfile, in XML or JSON Lines format."""
         if not checkfile.exists():
             err_msg = f"Trajectory {checkfile} does not exist."
             _logger.error(err_msg)
@@ -669,13 +694,14 @@ class Trajectory(Generic[T_Noise, T_State]):
         )
 
         # Read in trajectory data
-        tree = ET.parse(checkfile.absolute())
-        root = tree.getroot()
-        snapshots = root.find("snapshots")
-        if snapshots is not None:
-            for snap in snapshots:
-                time, score, noise, state = read_xml_snapshot(snap)
-                rest_traj._snaps.append(Snapshot[T_Noise, T_State](time=time, score=score, noise=noise, state=state))
+        chkfile_io = jsonlutils if checkfile.suffix == ".jsonl" else xmlutils
+        header, snaps = chkfile_io.read_trajectory(checkfile.absolute())
+        if header["id"] != rest_traj.idstr():
+            err_msg = f"Chkfile {checkfile} holds trajectory {header['id']}, not {rest_traj.idstr()}"
+            _logger.error(err_msg)
+            raise ValueError(err_msg)
+        for snap_time, score, noise, state in snaps:
+            rest_traj._snaps.append(Snapshot[T_Noise, T_State](time=snap_time, score=score, noise=noise, state=state))
 
         # If the trajectory is frozen, that is all we need. Otherwise
         # handle sparse state, tail and necessary fmodel initialization
@@ -838,8 +864,8 @@ class Trajectory(Generic[T_Noise, T_State]):
         # Update the checkfile
         # It needs to be done after copying the history
         # as the unique traj ID uses the length of the history
-        xml_name = f"{new_traj.idstr()}.xml"
-        new_traj.set_checkfile(Path(rst_traj.get_checkfile().parents[0] / xml_name))
+        new_traj.set_checkfile(Path(rst_traj.get_checkfile().parents[0] / new_traj.checkfile_name()))
+        new_traj._on_disk = rst_traj._on_disk
 
         return new_traj
 
@@ -944,11 +970,13 @@ class Trajectory(Generic[T_Noise, T_State]):
             rest_traj._branch_diagnostics(ancestor_id, discarded_id, rest_traj.unique_id(), weight, rest_traj._t_cur)
 
     def store(self, traj_file: Path | None = None, write_metadata_json: bool = False) -> None:
-        """Store the trajectory data to an XML chkfile.
+        """Store the trajectory data to a chkfile.
 
         The default behavior is to store the trajectory into the
         file specified by the attribute self._checkFile unless a
-        different path is provided.
+        different path is provided. The format follows the file
+        extension: a .jsonl chkfile is appended with the snapshots
+        not yet on disk, otherwise the entire XML file is written.
         The metadata are not writen to file by default, as the pyREVS database
         handle metadata in an SQL file. It can be triggered when using trajectories
         in stand-alone.
@@ -957,19 +985,11 @@ class Trajectory(Generic[T_Noise, T_State]):
             traj_file: an optional path file to store the trajectory to
             write_metadata_json: an optional boolean to also write the metadata json dict
         """
-        root = ET.Element(self.idstr())
-        root.append(dict_to_xml("params", asdict(self._traj_cfg)))
-        snaps_xml = ET.SubElement(root, "snapshots")
-        # The tail is part of the known trajectory history
-        for k, snap in enumerate(self._snaps + self._tail):
-            snaps_xml.append(make_xml_snapshot(k, snap.time, snap.score, snap.noise, snap.state))
-        tree = ET.ElementTree(root)
-        ET.indent(tree, space="\t", level=0)
-
-        if traj_file is not None:
-            tree.write(traj_file.as_posix())
+        traj_path = traj_file if traj_file is not None else self._checkFile
+        if traj_path.suffix == ".jsonl":
+            self._store_jsonl(traj_path)
         else:
-            tree.write(self._checkFile.as_posix())
+            self._store_xml(traj_path)
 
         # Separately dumps the metadata if requested
         if write_metadata_json:
@@ -980,6 +1000,90 @@ class Trajectory(Generic[T_Noise, T_State]):
             )
             with json_path.open("w") as f:
                 f.write(self.serialize_metadata_json())
+
+    def _store_xml(self, path: Path) -> None:
+        """Write the entire trajectory to an XML chkfile.
+
+        Args:
+            path: the chkfile path
+        """
+        # The tail is part of the known trajectory history
+        xmlutils.write_trajectory(path, self.idstr(), asdict(self._traj_cfg), _snapshot_data(self._snaps + self._tail))
+
+    def _store_jsonl(self, path: Path) -> None:
+        """Store the trajectory to a JSON Lines chkfile.
+
+        The trajectory chkfile is appended with the snapshots not yet on disk,
+        found from the index of the last snapshot in the file. The file is
+        written entirely if it does not exist, or if it is not the trajectory
+        chkfile.
+
+        Args:
+            path: the chkfile path
+
+        Raises:
+            RuntimeError if the chkfile holds a different history than the trajectory,
+            e.g. when written by another copy of the trajectory
+        """
+        # The tail is part of the known trajectory history
+        known = self._snaps + self._tail
+        is_chkfile = path == self._checkFile
+        if not is_chkfile or not path.exists():
+            jsonlutils.write_trajectory(path, self.idstr(), asdict(self._traj_cfg), _snapshot_data(known))
+            last_k = len(known) - 1
+        else:
+            # Skip reading the end of the file if it has not changed since the last store
+            cache = self._chk_cache
+            if cache is not None and cache[0] == path.as_posix() and cache[1] == path.stat().st_size:
+                last_k = cache[2]
+            else:
+                last = jsonlutils.last_snapshot(path)
+                last_k = -1 if last is None else last[0]
+                if last is not None:
+                    self._check_chkfile_history(path, known, last)
+            new_snaps = known[last_k + 1 :]
+            jsonlutils.append_snapshots(path, last_k + 1, _snapshot_data(new_snaps))
+            last_k += len(new_snaps)
+
+        # Only skip the next check when the chkfile and the trajectory history match:
+        # an outdated copy behind the chkfile is checked again once it catches up
+        if is_chkfile:
+            in_sync = last_k == len(known) - 1
+            self._chk_cache = (path.as_posix(), path.stat().st_size, last_k) if in_sync else None
+
+    def _check_chkfile_history(
+        self, path: Path, known: list[Snapshot[T_Noise, T_State]], last: tuple[int, float, float]
+    ) -> None:
+        """Check that the last snapshot of a chkfile matches the trajectory history.
+
+        Appending to a chkfile written by another copy of the trajectory, which took
+        different steps, would mix two histories. The score is compared with the
+        replay tolerance, since replaying the trajectory tail recomputes the scores.
+
+        Args:
+            path: the chkfile path
+            known: the known snapshots of the trajectory
+            last: the (index, time, score) of the last snapshot in the chkfile
+
+        Raises:
+            RuntimeError if the last chkfile snapshot differs from the trajectory one
+        """
+        k, snap_time, score = last
+        if k >= len(known):
+            # The chkfile is ahead of this (outdated) copy: nothing to append
+            return
+        snap = known[k]
+        if not (
+            isclose(snap.time, snap_time, rel_tol=0.0, abs_tol=1e-12)
+            and isclose(snap.score, score, rel_tol=REPLAY_RTOL, abs_tol=REPLAY_ATOL)
+        ):
+            err_msg = (
+                f"Chkfile {path} holds a different history than trajectory {self.idstr()} at snapshot {k}"
+                f" (time {snap_time}, score {score} instead of time {snap.time}, score {snap.score}):"
+                " was it written by another copy of the trajectory ?"
+            )
+            _logger.error(err_msg)
+            raise RuntimeError(err_msg)
 
     def set_weight(self, weight: float) -> None:
         """Set the trajectory weight.
