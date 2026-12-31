@@ -33,8 +33,17 @@ class AMSDatabaseExtension(StrategyDatabaseExtension):
         self._ams_db: AMSDB | None = None
         self._init_ensemble_done: bool = False
 
+    def _metadata_file(self) -> Path:
+        """Return the path to the extension metadata file."""
+        return Path(self._tdb.name()) / "ams_metadata.json"
+
     def initialize(self, nsplitting: int, tdb: Database) -> None:
         """Initialize the AMS database extension.
+
+        If an on-disk database with AMS metadata already exists, the initial
+        ensemble status is read from disk to enable restarts. The initial
+        ensemble needs work again if more trajectories are requested than
+        the database holds.
 
         Args:
             nsplitting: maximum number of splitting iterations
@@ -43,6 +52,12 @@ class AMSDatabaseExtension(StrategyDatabaseExtension):
         self._nsplitting = nsplitting
         self._tdb = tdb
         self._ams_db = AMSDB(self._req_tdb_db().engine())
+
+        if tdb.to_disk() and self._metadata_file().exists():
+            with self._metadata_file().open("r") as f:
+                init_ensemble_done = json.load(f)["init_ensemble_done"]
+            n_traj_in_db = self._req_tdb_db().get_trajectory_count()
+            self._init_ensemble_done = init_ensemble_done and n_traj_in_db >= tdb.n_traj()
 
     def initialize_from_database(self, tdb: Database) -> None:
         """Initialize the AMS database extension.
@@ -56,18 +71,16 @@ class AMSDatabaseExtension(StrategyDatabaseExtension):
 
     def serialize(self) -> None:
         """Serialize the extension."""
-        spath = Path(self._tdb.name()) / "ams_metadata.json"
         data = {
             "nsplitting": self._nsplitting,
             "init_ensemble_done": self._init_ensemble_done,
         }
-        with spath.open("w") as f:
+        with self._metadata_file().open("w") as f:
             json.dump(data, f, indent=2)
 
     def deserialize(self) -> None:
-        """Serialize the extension."""
-        spath = Path(self._tdb.name()) / "ams_metadata.json"
-        with spath.open("r") as f:
+        """Deserialize the extension."""
+        with self._metadata_file().open("r") as f:
             data = json.load(f)
         self._nsplitting = data["nsplitting"]
         self._init_ensemble_done = data["init_ensemble_done"]
