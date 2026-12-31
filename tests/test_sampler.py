@@ -757,3 +757,33 @@ def test_tams_on_disk_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             _, snaps = read_trajectory(traj.get_checkfile())
             assert [s[1] for s in snaps] == list(traj.get_score_array())
         assert traj.score_max() == max(traj.get_score_array())
+
+
+def test_restart_database_created_before_jsonl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A database created before the chkfile_format option cannot be restarted."""
+    monkeypatch.chdir(tmp_path)
+    params = {
+        "sampler": {"strategy": "ams"},
+        "runtime": {"loglevel": "WARNING"},
+        "ams": {"target_score": 0.15, "ntrajectories": 10, "nsplititer": 5, "variant": "tams", "end_time": 0.02},
+        "runner": {"type": "asyncio", "nworkers": 2},
+        "database": {"path": "test.tdb"},
+        "trajectory": {"step_size": 0.001, "chkfile_format": "xml"},
+    }
+    Path("input.toml").write_text(toml.dumps(params))
+    build_sampler(fmodel_t=SimpleFModel, a_args=["-i", "input.toml"]).run()
+
+    # Databases created before the chkfile_format option store chkfile_dump_all = false
+    stored = Path("test.tdb/input_params.toml")
+    stored_cfg = toml.loads(stored.read_text())
+    del stored_cfg["trajectory"]["chkfile_format"]
+    stored_cfg["trajectory"]["chkfile_dump_all"] = False
+    stored.write_text(toml.dumps(stored_cfg))
+
+    # Refused whatever the input, even when the trajectory parameters would match
+    del params["trajectory"]["chkfile_format"]
+    for traj_options, extra_args in [({}, []), ({"chkfile_dump_all": False}, []), ({}, ["-ov"])]:
+        params["trajectory"] = {"step_size": 0.001, **traj_options}
+        Path("input.toml").write_text(toml.dumps(params))
+        with pytest.raises(ValueError, match="created by an earlier pyREVS version"):
+            build_sampler(fmodel_t=SimpleFModel, a_args=["-i", "input.toml", *extra_args])

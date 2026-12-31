@@ -10,7 +10,7 @@ from pyrevs.utils.jsonlutils import JSONLUtilsError
 from pyrevs.utils.jsonlutils import append_snapshots
 from pyrevs.utils.jsonlutils import decode_value
 from pyrevs.utils.jsonlutils import encode_value
-from pyrevs.utils.jsonlutils import last_snapshot_index
+from pyrevs.utils.jsonlutils import last_snapshot
 from pyrevs.utils.jsonlutils import read_trajectory
 from pyrevs.utils.jsonlutils import write_trajectory
 
@@ -123,14 +123,14 @@ def test_append(tmp_path: Path):
     assert path.read_text().startswith(before)
     _, snaps = read_trajectory(path)
     _assert_snaps_equal(snaps, _snaps(5))
-    assert last_snapshot_index(path) == 4
+    assert last_snapshot(path) == (4, 0.4, 0.04)
 
 
 def test_last_index_header_only(tmp_path: Path):
     """A trajectory without snapshot has no last index."""
     path = tmp_path / "traj.jsonl"
     write_trajectory(path, "traj000001_0000", {}, [])
-    assert last_snapshot_index(path) == -1
+    assert last_snapshot(path) is None
     assert read_trajectory(path)[1] == []
 
 
@@ -139,7 +139,7 @@ def test_last_index_long_lines(tmp_path: Path):
     path = tmp_path / "traj.jsonl"
     big = [(0.1 * k, 0.0, np.arange(2000, dtype=float), None) for k in range(4)]
     write_trajectory(path, "traj000001_0000", {}, big)
-    assert last_snapshot_index(path) == 3
+    assert last_snapshot(path)[0] == 3
 
 
 def test_incomplete_last_line(tmp_path: Path, caplog: pytest.LogCaptureFixture):
@@ -153,7 +153,7 @@ def test_incomplete_last_line(tmp_path: Path, caplog: pytest.LogCaptureFixture):
     _assert_snaps_equal(snaps, _snaps(4))
     assert "incomplete last line" in caplog.text
 
-    assert last_snapshot_index(path) == 3
+    assert last_snapshot(path) == (3, 0.30000000000000004, 0.03)
     assert path.read_text().endswith("\n")
     append_snapshots(path, 4, _snaps(6, first=4))
     _, snaps = read_trajectory(path)
