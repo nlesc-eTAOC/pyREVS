@@ -7,6 +7,7 @@ import errno
 import gc
 import logging
 import os
+import re
 import socket
 import sys
 from typing import IO
@@ -18,6 +19,10 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 RUN_LOCK_FILE = ".pyrevs_run.lock"
+
+# The holder record written by RunLock. The lock file can be edited by anyone with
+# write access to the database, so only a record matching this format is ever logged.
+_HOLDER_RE = re.compile(r"host=[A-Za-z0-9._-]{1,253} pid=[0-9]{1,10} since=[0-9T:+.-]{1,32}")
 
 # Errors meaning the lock is held by someone else
 _HELD_ERRNOS = {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
@@ -141,12 +146,17 @@ class RunLock:
             pass
 
     def _read_holder(self) -> str:
-        """Return the recorded lock holder (best effort)."""
+        """Return the recorded lock holder (best effort).
+
+        Anything other than a well-formed holder record is ignored, so the
+        file content cannot inject arbitrary text into the logs.
+        """
         try:
-            info = self._lock_path.read_text().strip()
-        except OSError:
+            with self._lock_path.open("r") as f:
+                info = f.read(512).strip()
+        except (OSError, UnicodeDecodeError):
             return ""
-        return f" ({info})" if info else ""
+        return f" ({info})" if _HOLDER_RE.fullmatch(info) else ""
 
     def __del__(self) -> None:
         """Release the lock when the object is collected."""

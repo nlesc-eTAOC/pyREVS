@@ -10,7 +10,9 @@ from pyrevs.core import CoreDB
 from pyrevs.database import Database
 from pyrevs.sampler import build_sampler
 from pyrevs.utils import runlock
+from pyrevs.utils.runlock import RUN_LOCK_FILE
 from pyrevs.utils.runlock import RunLock
+from pyrevs.utils.utils import is_windows_os
 from tests.models import SimpleFModel
 
 _HOLD_LOCK_SCRIPT = """
@@ -65,8 +67,17 @@ def test_run_lock_held_by_another_process(tmp_path: Path):
     try:
         assert holder.stdout is not None
         assert holder.stdout.readline().strip() == "locked"
-        with pytest.raises(RuntimeError, match="already in use by another pyREVS run"):
+        with pytest.raises(RuntimeError, match="already in use by another pyREVS run") as exc_info:
             RunLock(tmp_path).acquire()
+        if not is_windows_os():
+            # The holder record is reported (on Windows, the locked file cannot be read)
+            assert f"pid={holder.pid}" in str(exc_info.value)
+
+            # Tampered lock file content never makes it into the logs
+            (tmp_path / RUN_LOCK_FILE).write_text("x\n[ERROR] forged log line\n")
+            with pytest.raises(RuntimeError, match="already in use by another pyREVS run") as exc_info:
+                RunLock(tmp_path).acquire()
+            assert "forged" not in str(exc_info.value)
     finally:
         # No clean up in the holder: the OS must release the lock
         holder.kill()
