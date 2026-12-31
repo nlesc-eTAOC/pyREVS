@@ -235,16 +235,20 @@ def test_lock_and_complete_unknown_trajectory():
 
 
 def test_lock_and_release_multiple_trajectory():
-    """Lock and release several trajectory in the CoreDB."""
+    """Release all locked trajectories, leaving completed ones untouched."""
     poolfile = CoreDB("test.db")
-    for i in range(10):
-        poolfile.add_trajectory(f"test{i}.xml", "")
-        status = poolfile.lock_trajectory(0)
+    for i in range(4):
+        poolfile.add_trajectory(f"test{i}.xml", {})
+    for i in range(3):
+        assert poolfile.lock_trajectory(i)
+    poolfile.mark_trajectory_as_completed(2)
+    assert poolfile.get_locked_trajectories() == [0, 1]
+
     poolfile.release_all_trajectories()
-    status = True
-    for _ in range(10):
-        status = status or poolfile.lock_trajectory(0)
-    assert status
+    assert poolfile.get_locked_trajectories() == []
+    assert [poolfile.get_trajectory_status(i) for i in range(4)] == ["idle", "idle", "completed", "idle"]
+    with pytest.raises(ValueError):
+        poolfile.get_trajectory_status(4)
     del poolfile
     Path("./test.db").unlink(missing_ok=True)
 

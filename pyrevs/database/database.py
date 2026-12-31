@@ -23,8 +23,11 @@ from pyrevs.diagnostics import DiagDB
 from pyrevs.trajectory import Trajectory
 from pyrevs.trajectory import TrajectoryConfig
 from pyrevs.trajectory.trajectory import form_trajectory_id
+from pyrevs.utils.jsonlutils import read_trajectory as read_jsonl_trajectory
+from pyrevs.utils.runlock import RunLock
 from pyrevs.utils.utils import get_module_local_import
 from pyrevs.utils.xmlutils import new_element
+from pyrevs.utils.xmlutils import read_trajectory as read_xml_trajectory
 from pyrevs.utils.xmlutils import xml_to_dict
 from .config import DatabaseConfig
 
@@ -133,6 +136,9 @@ class Database(Generic[T_Noise, T_State]):
         # Strategy-specific database extension
         self._strategy_extension: StrategyDatabaseExtension | None = None
 
+        # Guard against concurrent writers, held by writable on-disk databases
+        self._run_lock: RunLock | None = None
+
     @classmethod
     def create(
         cls,
@@ -158,6 +164,7 @@ class Database(Generic[T_Noise, T_State]):
             return db
 
         db._setup_folder()
+        db.acquire_run_lock()
         db._write_metadata()
         db._serialize_fmodel()
         db.init_traj_pool()
@@ -165,21 +172,43 @@ class Database(Generic[T_Noise, T_State]):
         return db
 
     @classmethod
-    def load(cls, a_path: Path, read_only: bool = True) -> Database[T_Noise, T_State]:
+    def load(cls, a_path: Path, read_only: bool = True, run_lock: RunLock | None = None) -> Database[T_Noise, T_State]:
         """Instantiate a pyREVS database from disk.
+
+        A writable database takes the database run lock, so that only one
+        run writes to it at a time, then recovers trajectories left locked
+        by an interrupted run (see recover_interrupted_trajectories).
 
         Args:
             a_path: the path to the database
             read_only: the database access mode
+            run_lock: an already acquired run lock to hand over to the database
 
         Return:
             a pyREVS database object
+
+        Raises:
+            RuntimeError: if the database is writable and already in use by another run
         """
         if not a_path.exists():
             err_msg = f"Database {a_path} does not exist !"
             _logger.error(err_msg)
             raise FileNotFoundError(err_msg)
 
+        if not read_only and run_lock is None:
+            run_lock = RunLock(a_path)
+            run_lock.acquire()
+
+        try:
+            return cls._load(a_path, read_only, run_lock)
+        except BaseException:
+            if run_lock is not None:
+                run_lock.release()
+            raise
+
+    @classmethod
+    def _load(cls, a_path: Path, read_only: bool, run_lock: RunLock | None) -> Database[T_Noise, T_State]:
+        """Instantiate a pyREVS database from disk, the run lock being already handled."""
         # Load Config
         cfg_path = a_path / "input_params.toml"
         if not cfg_path.exists():
@@ -204,8 +233,11 @@ class Database(Generic[T_Noise, T_State]):
             fmodel_t = getattr(mod, cls_name)
 
         db = cls(fmodel_t, config, read_only)
+        db._run_lock = None if read_only else run_lock
         db._load_metadata()
         db.init_traj_pool()
+        if not read_only:
+            db.recover_interrupted_trajectories()
 
         return db
 
@@ -293,6 +325,91 @@ class Database(Generic[T_Noise, T_State]):
 
         if self.to_disk():
             self._write_metadata()
+
+    def recover_interrupted_trajectories(self) -> None:
+        """Recover the trajectories left locked by an interrupted run.
+
+        A worker releases its trajectory and updates its SQL metadata only once
+        its advance ends. A worker killed mid-advance (crash, Dask/SLURM shutdown)
+        leaves its trajectory locked, with metadata older than its checkfile,
+        which the worker kept updating. As the run lock guarantees no other run
+        is active, any locked trajectory belongs to an interrupted run: its
+        metadata is rebuilt from its checkfile when they differ, and it is released.
+        """
+        if not self.to_disk():
+            return
+
+        pool_db = self._require_pool_db()
+        locked = pool_db.get_locked_trajectories()
+        if not locked:
+            return
+
+        n_repaired = 0
+        for traj_id in locked:
+            checkpath, metadata = pool_db.fetch_trajectory(traj_id)
+            checkfile = Path(self._abs_path) / checkpath
+            if checkfile.exists():
+                new_metadata = self._metadata_from_checkfile(checkfile, metadata)
+                if new_metadata != metadata:
+                    pool_db.update_trajectory(traj_id, checkpath, new_metadata)
+                    metadata = new_metadata
+                    n_repaired += 1
+            if metadata["terminated"]:
+                pool_db.mark_trajectory_as_completed(traj_id)
+            else:
+                pool_db.release_trajectory(traj_id)
+
+        wrn_msg = (
+            f"Recovered {len(locked)} trajectories left locked by an interrupted run, "
+            f"{n_repaired} of which had their metadata rebuilt from their checkfile"
+        )
+        _logger.warning(wrn_msg)
+
+    @staticmethod
+    def _metadata_from_checkfile(checkfile: Path, metadata: dict) -> dict:
+        """Return the SQL metadata of a trajectory, made consistent with its checkfile.
+
+        Only the fields that the checkfile determines are rebuilt. Whether the
+        trajectory terminated or converged is evaluated again upon its next advance.
+
+        Args:
+            checkfile: the trajectory checkfile
+            metadata: the trajectory metadata stored in SQL
+
+        Returns:
+            the metadata, updated if the checkfile holds a different number of snapshots
+        """
+        reader = read_xml_trajectory if checkfile.suffix == ".xml" else read_jsonl_trajectory
+        _, snaps = reader(checkfile)
+        if not snaps or len(snaps) == metadata["length"]:
+            return metadata
+
+        new_metadata = dict(metadata)
+        new_metadata["length"] = len(snaps)
+        new_metadata["t_cur"] = float(snaps[-1][0])
+        new_metadata["score_max"] = max(float(snap[1]) for snap in snaps)
+        new_metadata["nstep_compute"] = max(0, metadata["nstep_compute"] + len(snaps) - metadata["length"])
+        return new_metadata
+
+    def acquire_run_lock(self) -> None:
+        """Acquire the database run lock, if not already held.
+
+        Only writable on-disk databases are locked.
+
+        Raises:
+            RuntimeError: if the database is already in use by another run
+        """
+        if self._read_only or not self.to_disk():
+            return
+        if self._run_lock is None:
+            self._run_lock = RunLock(self._abs_path)
+        self._run_lock.acquire()
+
+    def release_run_lock(self) -> None:
+        """Release the database run lock, letting another run write to the database."""
+        if self._run_lock is not None:
+            self._run_lock.release()
+            self._run_lock = None
 
     def init_traj_pool(self) -> None:
         """Initialize the trajectory pool."""
@@ -834,3 +951,6 @@ class Database(Generic[T_Noise, T_State]):
 
         if hasattr(self, "_strategy_extension"):
             del self._strategy_extension
+
+        if hasattr(self, "_run_lock"):
+            self.release_run_lock()

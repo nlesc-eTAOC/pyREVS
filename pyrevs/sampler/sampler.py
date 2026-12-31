@@ -12,9 +12,12 @@ from pyrevs.database import Database
 from pyrevs.strategies.base import BaseSamplingStrategy
 from pyrevs.utils import setup_logger
 from pyrevs.utils.dbutils import prepare_database_path
+from pyrevs.utils.runlock import RunLock
 from .system_config import SystemConfig
 
 _logger = logging.getLogger(__name__)
+
+DB_INPUT_FILE = "input_params.toml"
 
 
 def parse_cl_args(a_args: list[str] | None = None) -> argparse.Namespace:
@@ -70,44 +73,61 @@ def build_system_config(cfg: Config) -> SystemConfig:
     return cfg.load(SystemConfig)
 
 
+def _update_database_inputs(db_path: Path, cfg: Config, sys_cfg: SystemConfig, overwrite: bool) -> None:
+    """Merge (or overwrite) the input parameters stored in an existing database."""
+    db_cfg = load_config(db_path / DB_INPUT_FILE)
+    if "chkfile_format" not in db_cfg.section_dict("trajectory"):
+        err_msg = (
+            f"Database {db_path} was created by an earlier pyREVS version and cannot be restarted."
+            " Set [database] restart = true to move it aside and start a new database."
+        )
+        _logger.error(err_msg)
+        raise ValueError(err_msg)
+    db_sys_cfg = build_system_config(db_cfg)
+
+    if overwrite:
+        updated_sys_cfg = sys_cfg
+        model_dict = cfg.section_dict("model")
+        wrn_msg = "Overwriting existing database input parameters might cause issues!"
+        _logger.warning(wrn_msg)
+    else:
+        updated_sys_cfg = SystemConfig.merge(db_sys_cfg, sys_cfg)
+        model_dict = db_cfg.section_dict("model")
+    updated_sys_cfg.write_toml(db_path / DB_INPUT_FILE, {"model": model_dict})
+
+
 def build_database(fmodel_t: Any, cfg: Config, sys_cfg: SystemConfig, overwrite: bool) -> Database:
-    """Build the database."""
-    def_toml_output = "input_params.toml"
-    # Instanciate the database
+    """Build the database.
+
+    An existing database is reloaded, unless a restart is requested. The
+    database run lock is taken before anything is written to an existing
+    database, so a database in use by another run is left untouched.
+    """
+    db_path = Path(sys_cfg.database.path) if sys_cfg.database.path else None
+
     # Load existing database if possible
-    if sys_cfg.database.path and Path(sys_cfg.database.path).exists() and not sys_cfg.database.restart:
-        # First build old system config
-        db_cfg = load_config(Path(sys_cfg.database.path) / def_toml_output)
-        if "chkfile_format" not in db_cfg.section_dict("trajectory"):
-            err_msg = (
-                f"Database {sys_cfg.database.path} was created by an earlier pyREVS version and cannot be restarted."
-                " Set [database] restart = true to move it aside and start a new database."
-            )
-            _logger.error(err_msg)
-            raise ValueError(err_msg)
-        db_sys_cfg = build_system_config(db_cfg)
+    if db_path and db_path.exists() and not sys_cfg.database.restart:
+        run_lock = RunLock(db_path)
+        run_lock.acquire()
+        try:
+            _update_database_inputs(db_path, cfg, sys_cfg, overwrite)
+            return Database.load(db_path, read_only=False, run_lock=run_lock)
+        except BaseException:
+            run_lock.release()
+            raise
 
-        # Merge & update, or overwrite
-        if overwrite:
-            updated_sys_cfg = sys_cfg
-            model_dict = cfg.section_dict("model")
-            wrn_msg = "Overwriting existing database input parameters might cause issues!"
-            _logger.warning(wrn_msg)
-        else:
-            updated_sys_cfg = SystemConfig.merge(db_sys_cfg, sys_cfg)
-            model_dict = db_cfg.section_dict("model")
-        updated_sys_cfg.write_toml(Path(sys_cfg.database.path) / def_toml_output, {"model": model_dict})
-
-        # Load
-        return Database.load(Path(sys_cfg.database.path), read_only=False)
-
-    # Archive old database if present and restart is requested
-    if sys_cfg.database.path:
-        prepare_database_path(Path(sys_cfg.database.path), sys_cfg.database.restart)
+    # Archive old database if present and restart is requested,
+    # unless another run is still using it
+    if db_path:
+        if db_path.exists():
+            old_db_lock = RunLock(db_path)
+            old_db_lock.acquire()
+            old_db_lock.release()
+        prepare_database_path(db_path, sys_cfg.database.restart)
 
     db = Database.create(fmodel_t, cfg)
-    if sys_cfg.database.path:
-        sys_cfg.write_toml(Path(sys_cfg.database.path) / def_toml_output, {"model": cfg.section_dict("model")})
+    if db_path:
+        sys_cfg.write_toml(db_path / DB_INPUT_FILE, {"model": cfg.section_dict("model")})
 
     return db
 
@@ -228,7 +248,12 @@ class RareEventSampler:
         inf_msg = f"Starting rare event sampling with {self._strategy} with walltime = {self._runtime_cfg.walltime} s"
         _logger.info(inf_msg)
 
-        self._strategy.sample(self._db, self._runtime_cfg.walltime, self._runtime_cfg.plot_diagnostics)
+        # The database run lock is held for the duration of the run only
+        self._db.acquire_run_lock()
+        try:
+            self._strategy.sample(self._db, self._runtime_cfg.walltime, self._runtime_cfg.plot_diagnostics)
+        finally:
+            self._db.release_run_lock()
 
     @property
     def database(self) -> Database:

@@ -317,9 +317,43 @@ class CoreDB(BaseSQLManager):
             return bool(traj)
 
     def release_all_trajectories(self) -> None:
-        """Release all trajectories in the DB."""
+        """Release all locked trajectories in the DB.
+
+        Completed trajectories are left untouched.
+        """
         with self.session_scope() as session:
-            session.execute(update(Trajectory).values(status="idle"))
+            session.execute(update(Trajectory).where(Trajectory.status == "locked").values(status="idle"))
+
+    def get_trajectory_status(self, traj_id: int) -> str:
+        """Get the status of a trajectory.
+
+        Args:
+            traj_id : The trajectory id
+
+        Returns:
+            The trajectory status, one of "idle", "locked" or "completed"
+
+        Raises:
+            ValueError if the trajectory with the given id does not exist
+        """
+        with self.session_scope() as session:
+            traj = session.get(Trajectory, traj_id + 1)
+            if traj:
+                return traj.status
+
+            err_msg = f"Trajectory {traj_id} does not exist"
+            _logger.error(err_msg)
+            raise ValueError(err_msg)
+
+    def get_locked_trajectories(self) -> list[int]:
+        """Get the ids of the locked trajectories.
+
+        Returns:
+            The list of locked trajectory ids
+        """
+        with self.session_scope() as session:
+            stmt = select(Trajectory.id).where(Trajectory.status == "locked").order_by(Trajectory.id)
+            return [traj_id - 1 for traj_id in session.execute(stmt).scalars().all()]
 
     def archive_trajectory(self, traj_file: str, metadata: dict) -> None:
         """Add a new trajectory to the archive container.
